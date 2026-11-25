@@ -1,0 +1,14 @@
+[package]
+name = "netplate"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Local archive for synthetic topology observations"
+license = "MIT"
+
+[profile.release]
+lto = "thin"
+
+[lints.rust]
+unsafe_code = "forbid"
+

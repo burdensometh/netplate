@@ -1,0 +1,59 @@
+# Small multi-generation synthetic inventory. The numbers are archive identifiers.
+reporter	1	local	alpha	7
+reporter	2	local	beta	9
+reporter	3	local	reserve	4
+node	1	1	100	red	shared	junction
+node	1	2	102	blue	shared	endpoint
+node	1	3	110	red	legacy	endpoint
+node	1	4	120	red	transfer	junction
+node	1	5	130	blue	staging	endpoint
+node	1	6	140	red	isolated	spare
+node	1	7	150	green	unattended	junction
+node	1	8	160	green	annex	endpoint
+node	1	9	170	red	scale	junction
+node	1	10	180	red	extreme	endpoint
+node	1	11	190	red	intermediate	junction
+node	1	12	191	red	unknown	endpoint
+node	2	1	201	blue	shared	endpoint
+node	2	2	102	blue	new-peer	endpoint
+node	2	4	100	red	relocated	junction
+node	3	1	201	blue	shared	endpoint
+node	3	2	102	blue	new-peer	endpoint
+port	1	1	out	10-15	exclusive
+port	1	1	out	20	reserved
+port	1	1	in	10-15	shared
+port	1	2	in	30-31	shared
+port	1	2	out	30-40	shared
+port	1	3	out	40-42	shared
+port	1	3	in	40-42	shared
+port	1	4	out	4-9	shared
+port	1	4	in	4-9	shared
+port	1	5	in	90-95	shared
+port	1	7	out	1-5	shared
+port	1	8	in	1-10	shared
+port	2	1	out	10-11	shared
+port	2	2	in	30-33	shared
+port	2	4	out	10-11	shared
+edge	1	1	10	2	30	1	10	80	7
+edge	1	1	10	2	30	1	11	80	7
+edge	1	1	10	2	30	1	11	80	7
+edge	1	1	10	2	30	1	11	80	2
+edge	1	1	10	2	30	2	21	80	7
+edge	1	1	10	2	30	3	15	60	-
+edge	1	1	10	2	30	3	16	60	0
+edge	1	1	11	3	41	1	22	90	6
+edge	1	1	12	4	7	1	23	40	5
+edge	1	1	14	5	90	1	24	20	12
+edge	1	1	16	5	90	1	25	20	11
+edge	1	1	20	5	99	1	26	20	11
+edge	1	2	30	1	10	2	30	75	3
+edge	1	2	31	1	99	3	31	75	2
+edge	1	4	7	1	12	1	36	40	4
+edge	1	7	5	8	9	2	55	15	10
+edge	1	9	1	11	1	1	51	30	18446744073709551615
+edge	1	11	2	10	2	1	52	30	1
+edge	1	9	2	12	2	1	53	30	-
+edge	2	1	10	2	30	1	90	10	9
+edge	2	4	10	2	31	1	91	10	9
+gap	1	1	13	omitted
+gap	1	7	2-4	omitted
