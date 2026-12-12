@@ -1,12 +1,17 @@
 mod blocks;
 mod directory;
 mod frame;
+mod reverse;
 mod scan;
 mod wire;
 
-pub use blocks::{Block, BlockDescription, ObservationPage};
+pub use blocks::{
+    decode_observation_row_at, encode_observations_with_offsets, Block, BlockDescription,
+    ObservationPage,
+};
 pub use directory::{Directory, Entry, Lookup};
 pub use frame::{Footer, Frame, Header, Kind, Version, FOOTER_LEN, FRAME_HEADER_LEN, HEADER_LEN, MAX_PAYLOAD};
+pub use reverse::{ReverseIndexPage, ReverseRecord};
 pub use scan::{parse_frame_header, HeaderRecord, PhysicalScan, ScanEnd};
 pub use wire::{fingerprint, Fingerprint};
 

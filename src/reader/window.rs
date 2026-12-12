@@ -1,7 +1,7 @@
 use super::{Archive, IoReport, Registry};
 use crate::adjacency::{Gap, Located, Observation, Position};
 use crate::dictionary::NodeKey;
-use crate::encoding::{Kind, Lookup};
+use crate::encoding::{Kind, Lookup, ReverseRecord};
 use crate::portspan::{PortDirection, PortRange};
 use crate::{NetError, Result};
 use std::io::{Read, Seek};
@@ -64,6 +64,59 @@ impl<R: Read + Seek> Archive<R> {
         if query.cursor.is_some() && query.mode == QueryMode::Recent {
             return Err(NetError::invalid("recent order does not provide a physical cursor"));
         }
+        if query.direction == PortDirection::Incoming {
+            if let Some(index) = self.reverse_index(query.owner.epoch)? {
+                return self.edges_from_reverse_index(query, serial, &index.records);
+            }
+        }
+        self.edges_scan(query, serial)
+    }
+
+    /// Incoming query served by the persistent reverse index: candidate
+    /// coordinates are filtered without touching unrelated observation
+    /// frames, and only the rows of the requested page are decoded.
+    fn edges_from_reverse_index(
+        &mut self, query: WindowQuery, serial: u64, records: &[ReverseRecord],
+    ) -> Result<QueryPage> {
+        let cursor = query.cursor;
+        let candidates: Vec<ReverseRecord> = records
+            .iter()
+            .copied()
+            .filter(|record| {
+                record.target_symbol == query.owner.symbol
+                    && query.ports.contains(record.target_port)
+                    && cursor.is_none_or(|cursor| {
+                        (record.block, record.slot) > (cursor.block, cursor.slot)
+                    })
+            })
+            .collect();
+        let mut next = None;
+        let selected = match query.mode {
+            QueryMode::Physical => {
+                let limit = query.size.get();
+                let page: Vec<ReverseRecord> = candidates.iter().take(limit).copied().collect();
+                if candidates.len() > limit {
+                    if let Some(last) = page.last() {
+                        next = Some(ArchiveCursor { serial, block: last.block, slot: last.slot });
+                    }
+                }
+                page
+            }
+            QueryMode::Recent => candidates,
+        };
+        let mut rows = self.read_indexed_rows(&selected)?;
+        if query.mode == QueryMode::Recent {
+            rows.sort_unstable_by(|a, b| {
+                b.value.sequence.cmp(&a.value.sequence).then_with(|| a.position.cmp(&b.position))
+            });
+            rows.truncate(query.size.get());
+        }
+        Ok(QueryPage { rows, next, metrics: self.report() })
+    }
+
+    /// Directory-driven physical scan used for outgoing queries and as the
+    /// fallback for archives without a reverse index.
+    fn edges_scan(&mut self, query: WindowQuery, serial: u64) -> Result<QueryPage> {
         let lookup = match query.direction {
             PortDirection::Outgoing => Lookup::nodes(Kind::Observations, query.owner, query.ports),
             PortDirection::Incoming => Lookup { epoch: Some(query.owner.epoch), ..Lookup::default() },

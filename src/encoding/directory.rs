@@ -113,6 +113,7 @@ impl Directory {
                 Kind::Directory => false,
                 Kind::Reporters => entry.epoch == 0 && entry.owner == 0 && entry.ports.is_none(),
                 Kind::Dictionary => entry.epoch > 0 && entry.owner == 0 && entry.ports.is_none() && entry.count > 0,
+                Kind::ReverseIndex => entry.epoch > 0 && entry.owner == 0 && entry.ports.is_none() && entry.count > 0,
                 _ => entry.epoch > 0 && entry.owner > 0 && entry.ports.is_some() && entry.count > 0,
             };
             if !valid {
@@ -127,6 +128,9 @@ impl Directory {
         for ((kind, _, _), indexes) in &owners {
             if matches!(kind, Kind::Dictionary | Kind::Reporters) && indexes.len() > 1 {
                 return Err(NetError::format(stop, "duplicate archive registry frame"));
+            }
+            if *kind == Kind::ReverseIndex && indexes.len() > 1 {
+                return Err(NetError::format(stop, "duplicate reverse index frame for epoch"));
             }
         }
         Ok(Self { entries, owners })

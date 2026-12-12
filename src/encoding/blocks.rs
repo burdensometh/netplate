@@ -1,4 +1,5 @@
 use super::frame::{Kind, Version};
+use super::reverse::{ReverseIndexPage, ReverseRecord};
 use super::wire::{Pack, Unpack};
 use crate::adjacency::{Gap, GapReason, Located, Observation, Position, Reporter, Reporters, Terminal};
 use crate::dictionary::{Dictionary, Node, NodeKey, NodeRole};
@@ -28,6 +29,7 @@ pub enum Block {
     Inventory { owner: NodeKey, direction: PortDirection, inventory: Inventory },
     Observations(ObservationPage),
     Gaps { owner: NodeKey, rows: Vec<Gap> },
+    ReverseIndex(ReverseIndexPage),
 }
 
 fn key(input: &mut Unpack<'_>) -> Result<NodeKey> {
@@ -82,6 +84,9 @@ impl Block {
             Self::Gaps { owner, rows } => (
                 Kind::Gaps, *owner, rows.len(), extent(rows.iter().map(|gap| gap.ports)),
             ),
+            Self::ReverseIndex(index) => {
+                (Kind::ReverseIndex, NodeKey::new(index.epoch, 0), index.records.len(), None)
+            }
         };
         if kind != Kind::Reporters && len == 0 {
             return Err(NetError::invalid(format!("empty {}", kind.label())));
@@ -98,7 +103,9 @@ impl Block {
             Self::Inventory { owner, direction, inventory } => {
                 write_inventory(&mut output, *owner, *direction, inventory, version)
             }
-            Self::Observations(page) => write_observations(&mut output, page, version)?,
+            Self::Observations(page) => {
+                write_observations(&mut output, page, version)?;
+            }
             Self::Gaps { owner, rows } => {
                 write_key(&mut output, *owner);
                 output.var(rows.len() as u64);
@@ -109,6 +116,10 @@ impl Block {
                     write_range(&mut output, gap.ports);
                     output.u8(gap.reason.code());
                 }
+            }
+            Self::ReverseIndex(index) => {
+                let payload = index.encode();
+                output.bytes(&payload);
             }
         }
         Ok(output.take())
@@ -130,6 +141,7 @@ impl Block {
                 }
                 Self::Gaps { owner, rows }
             }
+            Kind::ReverseIndex => Self::ReverseIndex(ReverseIndexPage::read(&mut input)?),
             Kind::Directory => return Err(NetError::format(origin, "expected ordinary frame")),
         };
         input.finish()?;
@@ -218,11 +230,25 @@ fn read_inventory(input: &mut Unpack<'_>, version: Version) -> Result<Block> {
     Ok(Block::Inventory { owner, direction, inventory: Inventory::new(entries)? })
 }
 
-fn write_observations(output: &mut Pack, page: &ObservationPage, version: Version) -> Result<()> {
+/// Encode an observation page and return the payload-relative byte offset at
+/// which each encoded row begins, in slot order.
+pub fn encode_observations_with_offsets(
+    page: &ObservationPage, version: Version,
+) -> Result<(Vec<u8>, Vec<u64>)> {
+    let mut output = Pack::default();
+    let offsets = write_observations(&mut output, page, version)?;
+    Ok((output.take(), offsets))
+}
+
+fn write_observations(
+    output: &mut Pack, page: &ObservationPage, version: Version,
+) -> Result<Vec<u64>> {
     write_key(output, page.owner);
     output.var(page.rows.len() as u64);
     let mut last_out = 0;
+    let mut offsets = Vec::with_capacity(page.rows.len());
     for located in &page.rows {
+        offsets.push(output.len() as u64);
         let row = &located.value;
         row.validate()?;
         if row.from.node != page.owner {
@@ -257,7 +283,7 @@ fn write_observations(output: &mut Pack, page: &ObservationPage, version: Versio
         }
         last_out = row.from.port;
     }
-    Ok(())
+    Ok(offsets)
 }
 
 fn read_observations(input: &mut Unpack<'_>, version: Version, index: u32) -> Result<ObservationPage> {
@@ -275,14 +301,7 @@ fn read_observations(input: &mut Unpack<'_>, version: Version, index: u32) -> Re
                 (out, input.v32()?, input.v16()?, input.v32()?, input.var()?, input.v32()?)
             }
         };
-        let cost = match input.u8()? {
-            0 => None,
-            1 => Some(match version {
-                Version::V1 => input.u64()?,
-                Version::V2 => input.var()?,
-            }),
-            _ => return Err(input.error("invalid metric marker")),
-        };
+        let cost = read_cost(&mut *input, version)?;
         let value = Observation {
             from: Terminal::new(owner, out),
             to: Terminal::new(NodeKey::new(owner.epoch, node), port),
@@ -296,5 +315,79 @@ fn read_observations(input: &mut Unpack<'_>, version: Version, index: u32) -> Re
         rows.push(Located { value, position: Position { block: index, offset, slot: slot as u32 } });
     }
     Ok(ObservationPage { owner, rows })
+}
+
+fn read_cost(input: &mut Unpack<'_>, version: Version) -> Result<Option<u64>> {
+    match input.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(match version {
+            Version::V1 => input.u64()?,
+            Version::V2 => input.var()?,
+        })),
+        _ => Err(input.error("invalid metric marker")),
+    }
+}
+
+/// Decode exactly one observation row at the witness offset recorded by a
+/// reverse index record, without decoding the other rows of its frame. The
+/// caller has already read and fingerprint-verified the containing frame.
+///
+/// For V2 the source port is a delta from the preceding row; the reverse
+/// record stores the row's absolute source port, so the delta varint is
+/// consumed to keep the stream aligned while the absolute port is used.
+pub fn decode_observation_row_at(
+    version: Version, owner: NodeKey, payload: &[u8], payload_origin: u64,
+    record: &ReverseRecord,
+) -> Result<Located<Observation>> {
+    if record.offset < payload_origin {
+        return Err(NetError::format(record.offset, "reverse record offset precedes frame payload"));
+    }
+    let relative = usize::try_from(record.offset - payload_origin)
+        .map_err(|_| NetError::format(record.offset, "row offset does not fit in usize"))?;
+    if relative >= payload.len() {
+        return Err(NetError::format(record.offset, "reverse record offset lies outside frame payload"));
+    }
+    let mut input = Unpack::new(&payload[relative..], record.offset);
+    let (out, target_symbol, target_port, reporter, sequence, capacity) = match version {
+        Version::V1 => {
+            let out = input.u16()?;
+            if out != record.source_port {
+                return Err(NetError::format(record.offset, "reverse index source port disagrees with row"));
+            }
+            (
+                out,
+                input.u32()?,
+                input.u16()?,
+                input.u32()?,
+                input.u64()?,
+                input.u32()?,
+            )
+        }
+        Version::V2 => {
+            let delta = input.v16()?;
+            // The delta is only needed to advance the byte stream; the index
+            // carries the canonical absolute source port.
+            let _ = delta;
+            (
+                record.source_port,
+                input.v32()?,
+                input.v16()?,
+                input.v32()?,
+                input.var()?,
+                input.v32()?,
+            )
+        }
+    };
+    let cost = read_cost(&mut input, version)?;
+    let value = Observation {
+        from: Terminal::new(owner, out),
+        to: Terminal::new(NodeKey::new(owner.epoch, target_symbol), target_port),
+        reporter, sequence, cost, capacity,
+    };
+    value.validate()?;
+    Ok(Located {
+        value,
+        position: Position { block: record.block, offset: record.offset, slot: record.slot },
+    })
 }
 

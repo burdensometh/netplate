@@ -1,7 +1,10 @@
 use super::{Archive, Registry};
 use crate::adjacency::{Gap, Located, Observation, Position};
 use crate::dictionary::NodeKey;
-use crate::encoding::{Block, Directory, Entry, Footer, Frame, Header, Kind, ObservationPage, Version, HEADER_LEN};
+use crate::encoding::{
+    encode_observations_with_offsets, Block, Directory, Entry, Footer, Frame, Header, Kind,
+    ObservationPage, ReverseIndexPage, ReverseRecord, Version, FRAME_HEADER_LEN, HEADER_LEN,
+};
 use crate::{NetError, Result};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -171,13 +174,20 @@ struct ArchiveWriter<W> {
     options: PublishOptions,
     entries: Vec<Entry>,
     offset: u64,
+    reverse: BTreeMap<u32, Vec<ReverseRecord>>,
 }
 
 impl<W: Write> ArchiveWriter<W> {
     fn begin(mut output: W, options: PublishOptions) -> Result<Self> {
         let header = Header { version: options.version, serial: options.serial };
         output.write_all(&header.encode())?;
-        Ok(Self { output, options, entries: Vec::new(), offset: HEADER_LEN as u64 })
+        Ok(Self {
+            output,
+            options,
+            entries: Vec::new(),
+            offset: HEADER_LEN as u64,
+            reverse: BTreeMap::new(),
+        })
     }
 
     fn frame(&mut self, kind: Kind, payload: &[u8]) -> Result<(u64, Frame)> {
@@ -201,6 +211,39 @@ impl<W: Write> ArchiveWriter<W> {
         Ok(())
     }
 
+    /// Write an observations frame and append its rows to the per-epoch reverse
+    /// index, recording the exact witness coordinates of every encoded row.
+    fn observation_block(&mut self, page: ObservationPage) -> Result<()> {
+        let description = Block::Observations(page.clone()).describe()?;
+        let (payload, row_offsets) =
+            encode_observations_with_offsets(&page, self.options.version)?;
+        let index = u32::try_from(self.entries.len()).map_err(|_| NetError::Limit("too many frames".into()))?;
+        let frame = Frame::new(Kind::Observations, self.options.version, index, &payload)?;
+        let start = self.offset;
+        let end = start.checked_add(frame.full_len()).ok_or_else(|| NetError::Limit("archive length overflow".into()))?;
+        self.output.write_all(&frame.encode())?;
+        self.output.write_all(&payload)?;
+        self.offset = end;
+        self.entries.push(Entry {
+            index: frame.index, kind: frame.kind, epoch: description.key.epoch, owner: description.key.symbol,
+            offset: start, length: frame.full_len() as u32, count: description.count, ports: description.ports,
+            sum: frame.sum,
+        });
+        let payload_origin = start + FRAME_HEADER_LEN as u64;
+        let records = self.reverse.entry(page.owner.epoch).or_default();
+        for (slot, (row, payload_offset)) in page.rows.iter().zip(row_offsets).enumerate() {
+            records.push(ReverseRecord {
+                target_symbol: row.value.to.node.symbol,
+                target_port: row.value.to.port,
+                source_port: row.value.from.port,
+                block: frame.index,
+                offset: payload_origin + payload_offset,
+                slot: slot as u32,
+            });
+        }
+        Ok(())
+    }
+
     fn record(mut self, plan: &ArchivePlan) -> Result<Self> {
         self.block(Block::Reporters(plan.registry.reporters.clone()))?;
         let mut observations = BTreeMap::<NodeKey, Vec<&Observation>>::new();
@@ -218,6 +261,15 @@ impl<W: Write> ArchiveWriter<W> {
                 let owner = NodeKey::new(epoch, node.symbol);
                 self.record_owner(owner, plan, observations.remove(&owner), gaps.remove(&owner))?;
             }
+        }
+        // The reverse indexes are ordinary frames written after every content
+        // frame so their records can reference stable physical positions.
+        let reverse = std::mem::take(&mut self.reverse);
+        for (epoch, records) in reverse {
+            if records.is_empty() {
+                continue;
+            }
+            self.block(Block::ReverseIndex(ReverseIndexPage { epoch, records }))?;
         }
         Ok(self)
     }
@@ -240,7 +292,7 @@ impl<W: Write> ArchiveWriter<W> {
                 value: (**row).clone(),
                 position: Position { block: 0, offset: 0, slot: 0 },
             }).collect();
-            self.block(Block::Observations(ObservationPage { owner, rows }))?;
+            self.observation_block(ObservationPage { owner, rows })?;
         }
         let mut gaps = gaps.unwrap_or_default();
         gaps.sort_by_key(|gap| gap.ports);

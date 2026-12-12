@@ -1,11 +1,12 @@
 use crate::adjacency::{Gap, Graph, Located, Observation, Reporter, Reporters};
 use crate::dictionary::{History, NodeKey};
 use crate::encoding::{
-    read_at, Block, Directory, Entry, Footer, Frame, Header, Kind, Lookup,
-    FOOTER_LEN, FRAME_HEADER_LEN, HEADER_LEN,
+    decode_observation_row_at, read_at, Block, Directory, Entry, Footer, Frame, Header, Kind,
+    Lookup, ReverseIndexPage, ReverseRecord, FOOTER_LEN, FRAME_HEADER_LEN, HEADER_LEN,
 };
 use crate::portspan::InventoryBook;
 use crate::{NetError, Result};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -151,6 +152,67 @@ impl<R: Read + Seek> Archive<R> {
         let entry = self.directory.at_offset(offset)
             .ok_or_else(|| NetError::Missing(format!("frame covering offset {offset}")))?;
         self.read(entry)
+    }
+
+    /// Load the persistent reverse index for an epoch. Archives published
+    /// before the index existed return `None`; callers fall back to a full
+    /// observation scan in that case.
+    pub fn reverse_index(&mut self, epoch: u32) -> Result<Option<ReverseIndexPage>> {
+        let entry = self
+            .directory()
+            .select(Lookup { kind: Some(Kind::ReverseIndex), epoch: Some(epoch), ..Lookup::default() })
+            .into_iter()
+            .next();
+        let Some(entry) = entry else { return Ok(None) };
+        match self.read(entry)? {
+            Block::ReverseIndex(index) => Ok(Some(index)),
+            _ => Err(NetError::invalid("reverse index frame decoded as another block kind")),
+        }
+    }
+
+    /// Decode exactly the rows named by reverse-index records, in the order
+    /// given. Each referenced observation frame is read and fingerprint
+    /// verified once per call and then only the requested rows are decoded,
+    /// so unrelated rows never contribute to the decoded-row counter.
+    pub fn read_indexed_rows(&mut self, records: &[ReverseRecord]) -> Result<Vec<Located<Observation>>> {
+        let mut frames: BTreeMap<u32, (Entry, Vec<u8>, u64)> = BTreeMap::new();
+        let mut rows = Vec::with_capacity(records.len());
+        for record in records {
+            if let Some((entry, payload, origin)) = frames.get(&record.block) {
+                let row = decode_observation_row_at(
+                    self.header.version, entry.node(), payload, *origin, record,
+                )?;
+                self.report.observation_rows += 1;
+                rows.push(row);
+                continue;
+            }
+            let entry = self.directory.get(record.block).ok_or_else(|| {
+                NetError::Missing(format!("reverse record references block {}", record.block))
+            })?;
+            if entry.kind != Kind::Observations {
+                return Err(NetError::invalid("reverse record does not reference an observation frame"));
+            }
+            let raw = read_at(&mut self.input, entry.offset, entry.length as usize)?;
+            self.report.body_bytes += u64::from(entry.length);
+            self.report.body_frames += 1;
+            let (prefix, data) = raw.split_at(FRAME_HEADER_LEN);
+            let frame = Frame::decode(prefix, entry.offset)?;
+            if frame.kind != entry.kind || frame.index != entry.index
+                || frame.version != self.header.version || frame.sum != entry.sum
+            {
+                return Err(NetError::format(entry.offset, "frame disagrees with directory"));
+            }
+            frame.verify(data, entry.offset)?;
+            let origin = entry.offset + FRAME_HEADER_LEN as u64;
+            let payload = data.to_vec();
+            let row = decode_observation_row_at(
+                self.header.version, entry.node(), &payload, origin, record,
+            )?;
+            self.report.observation_rows += 1;
+            frames.insert(record.block, (entry, payload, origin));
+            rows.push(row);
+        }
+        Ok(rows)
     }
 
     pub fn registries(&mut self) -> Result<Registry> {

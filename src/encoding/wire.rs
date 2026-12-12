@@ -73,6 +73,10 @@ impl Pack {
     pub(super) fn take(self) -> Vec<u8> {
         self.data
     }
+
+    pub(super) fn len(&self) -> usize {
+        self.data.len()
+    }
 }
 
 pub(super) struct Unpack<'a> {

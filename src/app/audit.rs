@@ -76,6 +76,14 @@ pub fn block(out: &mut dyn Write, path: &str, index: &str) -> Result<()> {
                 writeln!(out, "reporter\t{}\t{}\t{}\t{}", row.id, row.realm, row.label, row.grade)?;
             }
         }
+        Block::ReverseIndex(index) => {
+            writeln!(out, "reverse-index\t{}\t{}", index.epoch, index.records.len())?;
+            for record in &index.records {
+                writeln!(out, "reverse-record\t{}/{}\t{}\t{}\t{}\t{}\t{}",
+                    index.epoch, record.target_symbol, record.target_port,
+                    record.block, record.offset, record.slot, record.source_port)?;
+            }
+        }
     }
     output::io(out, archive.report())
 }

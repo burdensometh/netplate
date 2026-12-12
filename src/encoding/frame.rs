@@ -61,6 +61,9 @@ pub enum Kind {
     Observations,
     Gaps,
     Directory,
+    /// Per-epoch reverse index from incoming `(target node, target port)`
+    /// coordinates back to observation row positions.
+    ReverseIndex,
 }
 
 impl Kind {
@@ -72,6 +75,7 @@ impl Kind {
             Self::Observations => 4,
             Self::Gaps => 5,
             Self::Directory => 6,
+            Self::ReverseIndex => 7,
         }
     }
 
@@ -83,6 +87,7 @@ impl Kind {
             4 => Ok(Self::Observations),
             5 => Ok(Self::Gaps),
             6 => Ok(Self::Directory),
+            7 => Ok(Self::ReverseIndex),
             _ => Err(NetError::format(pos, format!("unknown frame kind {code}"))),
         }
     }
@@ -95,6 +100,7 @@ impl Kind {
             Self::Observations => "observations",
             Self::Gaps => "gaps",
             Self::Directory => "directory",
+            Self::ReverseIndex => "reverse-index",
         }
     }
 }
