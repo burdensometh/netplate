@@ -76,6 +76,13 @@ pub fn block(out: &mut dyn Write, path: &str, index: &str) -> Result<()> {
                 writeln!(out, "reporter\t{}\t{}\t{}\t{}", row.id, row.realm, row.label, row.grade)?;
             }
         }
+        Block::Migration(table) => {
+            writeln!(out, "migration\t{}\t{:016x}\t{}", table.source.serial, table.source.directory, table.pairs.len())?;
+            for pair in &table.pairs {
+                writeln!(out, "migration-pair\t{}\t{}\t{}\t{}\t{}\t{}", pair.source.block, pair.source.offset,
+                    pair.source.slot, pair.target.block, pair.target.offset, pair.target.slot)?;
+            }
+        }
     }
     output::io(out, archive.report())
 }

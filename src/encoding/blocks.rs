@@ -1,4 +1,5 @@
 use super::frame::{Kind, Version};
+use super::migration::{read_table, write_table, MigrationTable};
 use super::wire::{Pack, Unpack};
 use crate::adjacency::{Gap, GapReason, Located, Observation, Position, Reporter, Reporters, Terminal};
 use crate::dictionary::{Dictionary, Node, NodeKey, NodeRole};
@@ -28,6 +29,7 @@ pub enum Block {
     Inventory { owner: NodeKey, direction: PortDirection, inventory: Inventory },
     Observations(ObservationPage),
     Gaps { owner: NodeKey, rows: Vec<Gap> },
+    Migration(MigrationTable),
 }
 
 fn key(input: &mut Unpack<'_>) -> Result<NodeKey> {
@@ -82,8 +84,11 @@ impl Block {
             Self::Gaps { owner, rows } => (
                 Kind::Gaps, *owner, rows.len(), extent(rows.iter().map(|gap| gap.ports)),
             ),
+            Self::Migration(table) => (
+                Kind::Migration, NodeKey::new(0, 0), table.pairs.len(), None,
+            ),
         };
-        if kind != Kind::Reporters && len == 0 {
+        if kind != Kind::Reporters && kind != Kind::Migration && len == 0 {
             return Err(NetError::invalid(format!("empty {}", kind.label())));
         }
         Ok(BlockDescription { kind, key, count: count(len)?, ports })
@@ -110,6 +115,7 @@ impl Block {
                     output.u8(gap.reason.code());
                 }
             }
+            Self::Migration(table) => write_table(&mut output, table),
         }
         Ok(output.take())
     }
@@ -130,6 +136,7 @@ impl Block {
                 }
                 Self::Gaps { owner, rows }
             }
+            Kind::Migration => Self::Migration(read_table(&mut input)?),
             Kind::Directory => return Err(NetError::format(origin, "expected ordinary frame")),
         };
         input.finish()?;

@@ -1,7 +1,7 @@
 use crate::adjacency::{Gap, Graph, Located, Observation, Reporter, Reporters};
 use crate::dictionary::{History, NodeKey};
 use crate::encoding::{
-    read_at, Block, Directory, Entry, Footer, Frame, Header, Kind, Lookup,
+    read_at, Block, Directory, Entry, Footer, Frame, Header, Kind, Lookup, MigrationTable,
     FOOTER_LEN, FRAME_HEADER_LEN, HEADER_LEN,
 };
 use crate::portspan::InventoryBook;
@@ -193,6 +193,29 @@ impl<R: Read + Seek> Archive<R> {
             rows.extend(frame_rows);
         }
         Ok(rows)
+    }
+
+    /// The migration correspondence embedded in this archive, if it was
+    /// published as a migration target. It is stored as a single frame, so a
+    /// partially copied file never exposes a correspondence it does not have.
+    pub fn migration_map(&mut self) -> Result<Option<MigrationTable>> {
+        let entries = self.directory.select(Lookup { kind: Some(Kind::Migration), ..Lookup::default() });
+        match entries.as_slice() {
+            [] => Ok(None),
+            [entry] => match self.read(*entry)? {
+                Block::Migration(table) => {
+                    if table.target_serial != self.header.serial {
+                        return Err(NetError::invalid(format!(
+                            "migration table names target serial {} but this archive is {}",
+                            table.target_serial, self.header.serial
+                        )));
+                    }
+                    Ok(Some(table))
+                }
+                _ => unreachable!("migration lookup selects migration frames"),
+            },
+            _ => Err(NetError::format(0, "archive carries more than one migration frame")),
+        }
     }
 
     pub fn graph(&mut self, epoch: u32) -> Result<Graph> {

@@ -1,7 +1,11 @@
 use super::{Archive, Registry};
 use crate::adjacency::{Gap, Located, Observation, Position};
 use crate::dictionary::NodeKey;
-use crate::encoding::{Block, Directory, Entry, Footer, Frame, Header, Kind, ObservationPage, Version, HEADER_LEN};
+use crate::encoding::{
+    ArchiveIdentity, Block, Directory, Entry, Footer, Frame, Header, Kind, MigrationTable,
+    ObservationPage, Version, HEADER_LEN,
+};
+use crate::evidence::MigrationEvidence;
 use crate::{NetError, Result};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -41,6 +45,22 @@ pub struct PublishReceipt {
     pub header: Header,
     pub footer: Footer,
     pub bytes: u64,
+}
+
+/// The result of a migration: the published archive plus the standalone
+/// correspondence that names both versions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MigrationReceipt {
+    pub publication: PublishReceipt,
+    /// Direct input-to-output correspondence for this migration. The same
+    /// correspondence is embedded in the published archive.
+    pub evidence: MigrationEvidence,
+}
+
+impl MigrationReceipt {
+    pub fn is_empty(&self) -> bool {
+        self.evidence.rows.is_empty()
+    }
 }
 
 impl ArchivePlan {
@@ -141,29 +161,106 @@ fn scratch(path: &Path) -> Result<(PublishGuard, File)> {
 }
 
 pub fn prepare(path: impl AsRef<Path>, plan: &ArchivePlan, options: PublishOptions) -> Result<Prepared> {
+    prepare_with(path, plan, options, None)
+}
+
+fn prepare_with(
+    path: impl AsRef<Path>, plan: &ArchivePlan, options: PublishOptions,
+    migration: Option<&MigrationTable>,
+) -> Result<Prepared> {
     let path = path.as_ref();
     plan.validate()?;
     if options.serial == 0 || options.rows_per_frame.get() > 128_000 {
         return Err(NetError::invalid("invalid publication serial or frame row limit"));
     }
     let (guard, file) = scratch(path)?;
+    let receipt = write_archive(file, plan, options, migration)?;
+    Ok(Prepared { guard, target: path.to_owned(), receipt })
+}
+
+fn write_archive(
+    file: File, plan: &ArchivePlan, options: PublishOptions, migration: Option<&MigrationTable>,
+) -> Result<PublishReceipt> {
     let writer = BufWriter::new(file);
     let writer = ArchiveWriter::begin(writer, options)?;
-    let (mut output, receipt) = writer.record(plan)?.complete()?;
+    let (mut output, receipt) = writer.record(plan)?.record_migration(migration)?.complete()?;
     output.flush()?;
     output.get_ref().sync_all()?;
-    Ok(Prepared { guard, target: path.to_owned(), receipt })
+    Ok(receipt)
 }
 
 pub fn publish(path: impl AsRef<Path>, plan: &ArchivePlan, options: PublishOptions) -> Result<PublishReceipt> {
     prepare(path, plan, options)?.commit()
 }
 
-pub fn repack(input: impl AsRef<Path>, target: impl AsRef<Path>, options: PublishOptions) -> Result<PublishReceipt> {
+/// Publish the logical inventory in another layout, carrying a position
+/// correspondence from the input archive to the new file.
+///
+/// The correspondence is embedded in the target archive as a single migration
+/// frame, so the archive and its evidence can never be separated: a truncated
+/// or interrupted copy either lacks the frame entirely or exposes a complete,
+/// self-consistent map. The embedded map covers exactly this input-to-output
+/// migration; an earlier correspondence carried by the input is not composed
+/// into it, so different versions are never mixed in one map.
+pub fn migrate(
+    input: impl AsRef<Path>, target: impl AsRef<Path>, options: PublishOptions,
+) -> Result<MigrationReceipt> {
+    if options.serial == 0 || options.rows_per_frame.get() > 128_000 {
+        return Err(NetError::invalid("invalid publication serial or frame row limit"));
+    }
+    let target = target.as_ref();
     let mut archive = Archive::open_file(input.as_ref())?;
+    let source_identity = ArchiveIdentity::new(archive.header().serial, archive.footer().directory_sum);
+    let source_rows = archive.observations(Default::default())?;
     let plan = ArchivePlan::from_archive(&mut archive)?;
     drop(archive);
-    publish(target, &plan, options)
+
+    // First pass: write the target without a correspondence to learn the
+    // physical coordinates it assigns. The probe is removed on drop.
+    let (probe, probe_file) = scratch(target)?;
+    write_archive(probe_file, &plan, options, None)?;
+    let map = {
+        let mut staged = Archive::open_file(probe.temp.as_path())?;
+        let target_rows = staged.observations(Default::default())?;
+        MigrationTable::build(source_identity, options.serial, &source_rows, &target_rows)?
+    };
+    drop(probe);
+
+    // Second pass: write the final target with the correspondence embedded.
+    let prepared = prepare_with(target, &plan, options, Some(&map))?;
+    let evidence = {
+        let mut staged = Archive::open_file(prepared.staged_path())?;
+        MigrationEvidence::build(&mut staged, &map)?
+    };
+    let publication = prepared.commit()?;
+    Ok(MigrationReceipt { publication, evidence })
+}
+
+/// Republish the logical inventory without exporting the correspondence.
+/// The target still carries the embedded map from [`migrate`].
+pub fn repack(input: impl AsRef<Path>, target: impl AsRef<Path>, options: PublishOptions) -> Result<PublishReceipt> {
+    migrate(input, target, options).map(|receipt| receipt.publication)
+}
+
+/// Write a delivered correspondence to `path` as text. The write is staged to
+/// a sibling `*.pending` file, synced and renamed into place, so an interrupted
+/// delivery never leaves a half-written evidence file behind. The evidence
+/// names the target archive by serial and directory fingerprint, so a stale
+/// evidence file from an earlier migration is rejected rather than paired with
+/// the new archive.
+pub fn write_evidence(path: impl AsRef<Path>, evidence: &MigrationEvidence) -> Result<()> {
+    let path = path.as_ref();
+    let (guard, file) = scratch(path)?;
+    let mut writer = BufWriter::new(file);
+    crate::reader::write_migration(&mut writer, evidence)?;
+    writer.flush()?;
+    writer.get_ref().sync_all()?;
+    drop(writer);
+    let mut guard = guard;
+    fs::rename(&guard.temp, path)?;
+    guard.committed = true;
+    sync_parent(parent(path))?;
+    Ok(())
 }
 
 struct ArchiveWriter<W> {
@@ -249,6 +346,15 @@ impl<W: Write> ArchiveWriter<W> {
             self.block(Block::Gaps { owner, rows })?;
         }
         Ok(())
+    }
+
+    fn record_migration(mut self, migration: Option<&MigrationTable>) -> Result<Self> {
+        if let Some(table) = migration {
+            if !table.is_empty() {
+                self.block(Block::Migration(table.clone()))?;
+            }
+        }
+        Ok(self)
     }
 
     fn complete(mut self) -> Result<(W, PublishReceipt)> {

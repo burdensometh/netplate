@@ -22,7 +22,10 @@ impl fmt::Display for Terminal {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// One directed observation. `cost` distinguishes a missing measurement
+/// (`None`) from a measured zero (`Some(0)`); they are different values and
+/// must stay distinct through migration and reporting.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Observation {
     pub from: Terminal,
     pub to: Terminal,

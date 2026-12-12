@@ -60,6 +60,7 @@ pub enum Kind {
     Inventory,
     Observations,
     Gaps,
+    Migration,
     Directory,
 }
 
@@ -71,6 +72,7 @@ impl Kind {
             Self::Inventory => 3,
             Self::Observations => 4,
             Self::Gaps => 5,
+            Self::Migration => 7,
             Self::Directory => 6,
         }
     }
@@ -83,6 +85,7 @@ impl Kind {
             4 => Ok(Self::Observations),
             5 => Ok(Self::Gaps),
             6 => Ok(Self::Directory),
+            7 => Ok(Self::Migration),
             _ => Err(NetError::format(pos, format!("unknown frame kind {code}"))),
         }
     }
@@ -94,6 +97,7 @@ impl Kind {
             Self::Inventory => "inventory",
             Self::Observations => "observations",
             Self::Gaps => "gaps",
+            Self::Migration => "migration",
             Self::Directory => "directory",
         }
     }

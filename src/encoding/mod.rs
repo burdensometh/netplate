@@ -1,12 +1,14 @@
 mod blocks;
 mod directory;
 mod frame;
+mod migration;
 mod scan;
 mod wire;
 
 pub use blocks::{Block, BlockDescription, ObservationPage};
 pub use directory::{Directory, Entry, Lookup};
 pub use frame::{Footer, Frame, Header, Kind, Version, FOOTER_LEN, FRAME_HEADER_LEN, HEADER_LEN, MAX_PAYLOAD};
+pub use migration::{ArchiveIdentity, MigrationTable, PositionPair};
 pub use scan::{parse_frame_header, HeaderRecord, PhysicalScan, ScanEnd};
 pub use wire::{fingerprint, Fingerprint};
 

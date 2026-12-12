@@ -10,6 +10,9 @@ use std::io::Write;
 const USAGE: &str = "Netplate offline inventory archive
 publish INPUT ARCHIVE VERSION SERIAL ROWS
 repack ARCHIVE TARGET VERSION SERIAL ROWS
+migrate ARCHIVE TARGET VERSION SERIAL ROWS [EVIDENCE]
+resolve ARCHIVE EVIDENCE [SOURCE_BLOCK SOURCE_OFFSET SOURCE_SLOT]
+evidence ARCHIVE [TARGET]
 export ARCHIVE
 manifest ARCHIVE [EPOCH]
 inspect ARCHIVE [EPOCH]
@@ -49,7 +52,18 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<()> {
     match (command.as_str(), args.as_slice()) {
         ("help" | "--help" | "-h", []) => writeln!(out, "{USAGE}").map_err(Into::into),
         ("publish", [input, path, version, serial, rows]) => publish::pack(out, input, path, version, serial, rows),
-        ("repack", [input, path, version, serial, rows]) => publish::migrate(out, input, path, version, serial, rows),
+        ("repack", [input, path, version, serial, rows]) => publish::migrate(out, input, path, version, serial, rows, None),
+        ("migrate", [input, path, version, serial, rows]) => publish::migrate(out, input, path, version, serial, rows, None),
+        ("migrate", [input, path, version, serial, rows, evidence]) => {
+            publish::migrate(out, input, path, version, serial, rows, Some(evidence))
+        }
+        ("resolve", [path, evidence, rest @ ..]) if rest.len() == 0 || rest.len() == 3 => {
+            publish::resolve(out, path, evidence, rest)
+        }
+        ("evidence", [path]) => publish::evidence(out, path, None),
+        ("evidence", [path, target @ ..]) if target.len() <= 1 => {
+            publish::evidence(out, path, target.first().copied())
+        }
         ("export", [path]) => publish::export(out, path),
         ("manifest", [path]) => audit::manifest(out, path, None),
         ("manifest", [path, epoch]) => audit::manifest(out, path, Some(epoch)),

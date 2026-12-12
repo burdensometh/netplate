@@ -112,6 +112,7 @@ impl Directory {
             let valid = match entry.kind {
                 Kind::Directory => false,
                 Kind::Reporters => entry.epoch == 0 && entry.owner == 0 && entry.ports.is_none(),
+                Kind::Migration => entry.epoch == 0 && entry.owner == 0 && entry.ports.is_none(),
                 Kind::Dictionary => entry.epoch > 0 && entry.owner == 0 && entry.ports.is_none() && entry.count > 0,
                 _ => entry.epoch > 0 && entry.owner > 0 && entry.ports.is_some() && entry.count > 0,
             };
@@ -125,7 +126,7 @@ impl Directory {
             return Err(NetError::format(offset, "directory does not cover published frames"));
         }
         for ((kind, _, _), indexes) in &owners {
-            if matches!(kind, Kind::Dictionary | Kind::Reporters) && indexes.len() > 1 {
+            if matches!(kind, Kind::Dictionary | Kind::Reporters | Kind::Migration) && indexes.len() > 1 {
                 return Err(NetError::format(stop, "duplicate archive registry frame"));
             }
         }
