@@ -1,5 +1,5 @@
 use super::{Archive, Registry};
-use crate::adjacency::{Located, Observation, Position};
+use crate::adjacency::{Located, Observation, Position, Terminal};
 use crate::encoding::{Block, Kind, Lookup};
 use crate::portspan::{PortClass, PortDirection, PortRange};
 use crate::dictionary::NodeKey;
@@ -33,7 +33,19 @@ pub struct DeclarationWitness {
     pub position: Position,
 }
 
-fn classify(registry: &Registry, point: crate::adjacency::Terminal, direction: PortDirection) -> DeclarationStatus {
+/// Evidence for one observation row that an ordinary relation query excluded
+/// because a port declaration on one of its terminals is not usable.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RelationFault {
+    pub position: Position,
+    pub value: Observation,
+    pub side: PortDirection,
+    pub origin: NodeKey,
+    pub port: u16,
+    pub state: DeclarationStatus,
+}
+
+pub(super) fn classify(registry: &Registry, point: Terminal, direction: PortDirection) -> DeclarationStatus {
     match registry.inventory.get(point.node, direction) {
         None => DeclarationStatus::Missing,
         Some(inventory) => match inventory.classify(point.port) {
@@ -42,6 +54,29 @@ fn classify(registry: &Registry, point: crate::adjacency::Terminal, direction: P
             Some(_) => DeclarationStatus::Usable,
         },
     }
+}
+
+/// Report every terminal of an observation whose port declaration is not
+/// `Usable`. An empty result means both ends may participate in a relation.
+pub(super) fn faults(registry: &Registry, row: &Located<Observation>) -> Vec<RelationFault> {
+    let mut found = Vec::new();
+    for (side, terminal) in [
+        (PortDirection::Outgoing, row.value.from),
+        (PortDirection::Incoming, row.value.to),
+    ] {
+        let state = classify(registry, terminal, side);
+        if state != DeclarationStatus::Usable {
+            found.push(RelationFault {
+                position: row.position,
+                value: row.value.clone(),
+                side,
+                origin: terminal.node,
+                port: terminal.port,
+                state,
+            });
+        }
+    }
+    found
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

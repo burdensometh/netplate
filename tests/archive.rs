@@ -4,7 +4,7 @@ use netplate::encoding::{Kind, Lookup, PhysicalScan, ScanEnd, Version};
 use netplate::evidence::{locate_witness, PartitionPolicy, PartitionReport, Review, RowClaim};
 use netplate::portspan::{PortDirection, PortRange, PortSet};
 use netplate::reader::{
-    prepare, publish, read_inventory_text, repack, Archive, ArchivePlan, EpochCensus,
+    prepare, publish, read_inventory_text, repack, Archive, ArchivePlan, DeclarationStatus, EpochCensus,
     PublishOptions, QueryMode, StorageCensus, WindowQuery,
 };
 use std::fs;
@@ -166,4 +166,81 @@ fn storage_and_topology_reports_derive_from_published_records() {
     assert!(compared.totals.new_links > 0);
     assert!(compared.totals.retired_links > 0);
 }
+
+/// A fixture where one owner emits five observations: valid at 10 and 11,
+/// undeclared at 12, valid at 13, and a reserved destination port at 14.
+const MIXED: &[u8] = b"reporter\t1\tlocal\talpha\t7
+node\t1\t1\t100\tred\towner\tjunction
+node\t1\t2\t102\tblue\tpeer\tendpoint
+port\t1\t1\tout\t10-11\tshared
+port\t1\t1\tout\t13\tshared
+port\t1\t1\tout\t14\tshared
+port\t1\t1\tin\t5-30\tshared
+port\t1\t2\tin\t30\tshared
+port\t1\t2\tin\t5\treserved
+edge\t1\t1\t10\t2\t30\t1\t10\t80\t7
+edge\t1\t1\t11\t2\t30\t1\t11\t80\t7
+edge\t1\t1\t12\t2\t30\t1\t12\t80\t7
+edge\t1\t1\t13\t2\t30\t1\t13\t80\t7
+edge\t1\t1\t14\t2\t5\t1\t14\t80\t7
+";
+
+fn mixed_query(cursor: Option<netplate::reader::ArchiveCursor>, size: usize) -> WindowQuery {
+    WindowQuery {
+        owner: NodeKey::new(1, 1), ports: "1-100".parse().unwrap(), direction: PortDirection::Outgoing,
+        size: NonZeroUsize::new(size).unwrap(), mode: QueryMode::Physical, cursor,
+    }
+}
+
+#[test]
+fn ordinary_edges_keep_only_rows_with_usable_declarations_on_both_ends() {
+    let scratch = Scratch::new();
+    let name = scratch.0.join("mixed.np");
+    let source = read_inventory_text(Cursor::new(MIXED)).unwrap();
+    publish(&name, &source, options(Version::V2, 1, 2)).unwrap();
+    let mut archive = Archive::open_file(name).unwrap();
+    let page = archive.edges(mixed_query(None, 100)).unwrap();
+    let valid: Vec<_> = page.rows.iter().map(|row| row.value.from.port).collect();
+    assert_eq!(valid, [10, 11, 13]);
+    // Every rejected row leaves evidence naming the offending side and port.
+    let actual: Vec<_> = page.excluded.iter()
+        .map(|fault| (fault.side, fault.origin, fault.port, fault.state))
+        .collect();
+    let expected = [
+        (PortDirection::Outgoing, NodeKey::new(1, 1), 12, DeclarationStatus::Outside),
+        (PortDirection::Incoming, NodeKey::new(1, 2), 5, DeclarationStatus::Reserved),
+    ];
+    assert_eq!(actual, expected);
+    // Evidence keeps the physical coordinate of the rejected row.
+    for fault in &page.excluded {
+        let proof = locate_witness(&mut archive, fault.position).unwrap();
+        assert_eq!(fault.value, proof.value);
+    }
+}
+
+#[test]
+fn valid_rows_page_even_when_sandwiched_between_rejected_rows() {
+    let scratch = Scratch::new();
+    let name = scratch.0.join("pages.np");
+    let source = read_inventory_text(Cursor::new(MIXED)).unwrap();
+    publish(&name, &source, options(Version::V2, 2, 2)).unwrap();
+    let mut archive = Archive::open_file(name).unwrap();
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    let mut faults = Vec::new();
+    loop {
+        let page = archive.edges(mixed_query(cursor, 1)).unwrap();
+        for row in &page.rows {
+            let proof = locate_witness(&mut archive, row.position).unwrap();
+            assert_eq!(row.value, proof.value);
+            seen.push(row.value.from.port);
+        }
+        faults.extend(page.excluded.iter().map(|fault| (fault.port, fault.side)));
+        let Some(next) = page.next else { break };
+        cursor = Some(next);
+    }
+    assert_eq!(seen, [10, 11, 13]);
+    assert_eq!(faults, [(12, PortDirection::Outgoing), (5, PortDirection::Incoming)]);
+}
+
 

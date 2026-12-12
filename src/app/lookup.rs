@@ -114,11 +114,18 @@ fn coverage(out: &mut dyn Write, result: &ObservedWindow, request: WindowQuery) 
 }
 
 fn show_window(out: &mut dyn Write, archive: &mut Archive<File>, request: WindowQuery, view: WindowView) -> Result<()> {
-    let result = archive.window(request)?;
+    let result = match view {
+        WindowView::Edges => archive.window(request)?,
+        WindowView::Coverage | WindowView::Metrics => archive.window_all(request)?,
+    };
     match view {
         WindowView::Edges => {
             for row in &result.page.rows {
                 output::row(out, row)?;
+            }
+            for fault in &result.page.excluded {
+                writeln!(out, "declaration-fault\t{}\t{}\t{}\t{}\t{}",
+                    fault.side, fault.origin, fault.port, fault.state.label(), fault.position)?;
             }
             for gap in result.gaps {
                 writeln!(out, "gap\t{}\t{}\t{}", gap.owner, gap.ports, gap.reason)?;
